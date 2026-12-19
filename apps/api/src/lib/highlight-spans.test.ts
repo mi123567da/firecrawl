@@ -1,3 +1,4 @@
+import { marked } from "marked";
 import { parseMarkdownToSentences, assembleAnswer } from "./highlight-spans";
 
 describe("parseMarkdownToSentences", () => {
@@ -30,6 +31,62 @@ describe("assembleAnswer", () => {
     // Select only the "256GB" row (index 2) — header (index 0) must be pulled in.
     const out = assembleAnswer(sentences, [2]);
     expect(out).toBe("| Size | Price |\n| --- | --- |\n| 256GB | $899 |");
+  });
+
+  it.each([
+    ["甲\\|乙", "甲|乙"],
+    ["A \\| B", "A | B"],
+    ["`x\\|y`", "x|y"],
+    [String.raw`x\\\|y`, String.raw`x\|y`],
+    ["A&#124;B", "A|B"],
+    ["A&amp;#124;B", "A&#124;B"],
+  ])("keeps %s in one cell without losing the price", (cell, text) => {
+    const md = `| Name | Price |\n| --- | --- |\n| ${cell} | 18 |`;
+    const sentences = parseMarkdownToSentences(md);
+    expect(sentences.map(s => s.text)).toEqual([
+      "Name | Price",
+      `${text} | 18`,
+    ]);
+
+    const answer = assembleAnswer(sentences, [1]);
+    expect(marked.parse(answer)).toContain(`<td>${text}</td>`);
+    expect(marked.lexer(answer)[0]).toMatchObject({
+      type: "table",
+      rows: [[expect.anything(), { text: "18" }]],
+    });
+  });
+
+  it("keeps spaced pipes in the header and selected rows", () => {
+    const md = [
+      "| Name \\| ID | Price |",
+      "| --- | --- |",
+      "| A \\| B | 18 |",
+      "| Skip | 20 |",
+      "| C\\|D | 24 |",
+    ].join("\n");
+    const sentences = parseMarkdownToSentences(md);
+    expect(sentences.map(s => s.text)).toEqual([
+      "Name | ID | Price",
+      "A | B | 18",
+      "Skip | 20",
+      "C|D | 24",
+    ]);
+
+    const answer = assembleAnswer(sentences, [3, 1]);
+    expect(marked.lexer(answer)[0]).toMatchObject({
+      type: "table",
+      header: [{ text: "Name | ID" }, { text: "Price" }],
+      rows: [
+        [{ text: "A | B" }, { text: "18" }],
+        [{ text: "C|D" }, { text: "24" }],
+      ],
+    });
+  });
+
+  it("escapes pipes and asterisks when only the header is selected", () => {
+    const header = "| A\\|B\\* | Price |\n| --- | --- |";
+    const sentences = parseMarkdownToSentences(header + "\n| Tea | 18 |");
+    expect(assembleAnswer(sentences, [0])).toBe(header);
   });
 
   it("merges same-block text spans back into one paragraph", () => {

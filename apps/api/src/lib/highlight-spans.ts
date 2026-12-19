@@ -1,5 +1,5 @@
 import { lexer } from "marked";
-import type { MarkedToken, Token } from "marked";
+import type { MarkedToken, Token, Tokens } from "marked";
 import { decode as decodeHtmlEntities } from "he";
 
 // Shared candidate-span generation + structure-aware reassembly for the
@@ -18,6 +18,7 @@ interface Sentence {
   blockId: number;
   lang?: string;
   isHeader?: boolean;
+  tableCells?: string[];
 }
 
 const MARKED_TOKEN_TYPES = new Set([
@@ -48,8 +49,13 @@ function isMarkedToken(token: Token): token is MarkedToken {
   return MARKED_TOKEN_TYPES.has(token.type);
 }
 
-function formatTableRow(text: string): string {
-  return "| " + text.split(" | ").join(" | ") + " |";
+function escapeTablePipes(cell: string): string {
+  return cell.replaceAll("|", (_, offset) => {
+    // Double any literal backslashes before the pipe, then escape the pipe.
+    let start = offset;
+    while (cell[start - 1] === "\\") start--;
+    return "\\".repeat(offset - start + 1) + "|";
+  });
 }
 
 function extractInlineText(tokens: Array<Token>): string {
@@ -118,6 +124,23 @@ export function parseMarkdownToSentences(markdown: string): Array<Sentence> {
     }
   }
 
+  function pushTableRow(row: Tokens.TableCell[], bid: number, header = false) {
+    const cells = row
+      .map(cell => extractInlineText(cell.tokens).trim())
+      .filter(Boolean);
+    if (!cells.length) return;
+
+    const span: Sentence = {
+      text: cells.join(" | "),
+      source: "table",
+      blockId: bid,
+    };
+    if (header) span.isHeader = true;
+    // Keep the model text unchanged. Only literal pipes make it ambiguous.
+    if (cells.some(cell => cell.includes("|"))) span.tableCells = cells;
+    result.push(span);
+  }
+
   function walkBlocks(tokens: Array<Token>) {
     for (const token of tokens) {
       if (!isMarkedToken(token)) {
@@ -155,26 +178,9 @@ export function parseMarkdownToSentences(markdown: string): Array<Sentence> {
         }
         case "table": {
           const bid = blockId++;
-          const headerText = token.header
-            .map(cell => extractInlineText(cell.tokens).trim())
-            .filter(Boolean)
-            .join(" | ");
-          if (headerText) {
-            result.push({
-              text: headerText,
-              source: "table",
-              blockId: bid,
-              isHeader: true,
-            });
-          }
+          pushTableRow(token.header, bid, true);
           for (const row of token.rows) {
-            const rowText = row
-              .map(cell => extractInlineText(cell.tokens).trim())
-              .filter(Boolean)
-              .join(" | ");
-            if (rowText) {
-              result.push({ text: rowText, source: "table", blockId: bid });
-            }
+            pushTableRow(row, bid);
           }
           break;
         }
@@ -266,32 +272,17 @@ export function assembleAnswer(
 
   let tableRows: Array<string> | null = null;
 
-  function startTable(cur: (typeof selected)[number]) {
-    tableRows = [];
+  function appendTableRow(cur: Sentence) {
+    tableRows ??= [];
+    const cols = cur.tableCells?.map(escapeTablePipes) ?? cur.text.split(" | ");
     if (cur.isHeader) {
-      const cols = cur.text.split(" | ");
       const escaped = cols.map(c => c.replaceAll("*", String.raw`\*`));
-      tableRows.push(
+      tableRows.unshift(
         "| " + escaped.join(" | ") + " |",
         "| " + cols.map(() => "---").join(" | ") + " |",
       );
     } else {
-      tableRows.push(formatTableRow(cur.text));
-    }
-  }
-
-  function appendTableRow(cur: (typeof selected)[number]) {
-    if (!tableRows) {
-      startTable(cur);
-      return;
-    }
-    if (cur.isHeader) {
-      const cols = cur.text.split(" | ");
-      const escaped = cols.map(c => c.replaceAll("*", String.raw`\*`));
-      tableRows.unshift("| " + escaped.join(" | ") + " |");
-      tableRows.splice(1, 0, "| " + cols.map(() => "---").join(" | ") + " |");
-    } else {
-      tableRows.push(formatTableRow(cur.text));
+      tableRows.push("| " + cols.join(" | ") + " |");
     }
   }
 
@@ -322,12 +313,10 @@ export function assembleAnswer(
 
     if (cur.source === "table") {
       flushCode();
-      if (samePrevBlock && tableRows) {
-        appendTableRow(cur);
-      } else {
+      if (!samePrevBlock) {
         flushTable();
-        startTable(cur);
       }
+      appendTableRow(cur);
       continue;
     }
 
